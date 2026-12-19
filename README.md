@@ -140,7 +140,7 @@ npm run test:e2e   # playwright（需要先 npm run build；三個 viewport）
 ```
 
 - `?quality=low` 會關閉 bloom 同陰影（低階手機／CI 用）；預設 `high`。
-- 測試用 debug hook：`window.__minigolf`（`getState / advance / goToHole / fire / placeBall / worldToScreen / ballScreen / sceneStats`），只係用嚟做自動化驗證，唔會影響正常遊玩。
+- 測試用 debug hook：`window.__minigolf`（`getState / advance / goToHole / fire / placeBall / worldToScreen / ballScreen / ballVisualScreen / sceneStats`），只係用嚟做自動化驗證，唔會影響正常遊玩。`getState()` 回傳嘅 `visual.ball` 係真正畫出嚟嘅波 mesh 位置（同 `ball.visX/visZ`、足跡 `visual.trail`、滾動 `visual.spin` 一齊用嚟驗證打波後見到個波郁）。
 
 ### 自動解洞器 · Hole solver
 
@@ -149,7 +149,7 @@ npm run test:e2e   # playwright（需要先 npm run build；三個 viewport）
 ### 測試覆蓋 · Test coverage
 
 - **Vitest（42 個）**：牆反彈係數、冷氣機 >1 恢復、速度上限零穿牆、角落穩定、斜台加速、加速帶方向同單次觸發、木橋摩擦力、旗袋入洞／飛過龍、橋欄缺口出界、水池出界、木橋上「上一個安全位置」、風扇掃跌波＋決定性、預測同真打一致、9 洞定義（Par、Tee／旗袋淨空、機制齊全）、參考解法 ≤ Par、計分標籤／星／排名／進度合併、localStorage 讀寫同防呆清洗。
-- **Playwright（17 × 3 viewport = 51）**：3D 畫面非空白、HUD 位置／無橫向溢出、真實滑鼠拖桿（瞄準狀態 → 放手 → 桿數 +1 → 個波移動）、極短拖桿取消、SWING 掣拖桿、Esc 取消、兩種出界罰桿重置、成績表九行＋跳洞、入洞 banner＋自動下一洞、九洞全打完→完成畫面→新紀錄→再打一場、成績表重開、靜音持久化、視角轉向／重設、首次拖桿提示、兩個 cycle 換洞後 GPU 資源有界。
+- **Playwright（21 × 3 viewport = 63）**：3D 畫面非空白、HUD 位置／無橫向溢出、真實滑鼠拖桿（瞄準狀態 → 放手 → 桿數 +1 → 個波移動）、**打波後渲染波 mesh 逐幀經過中間位置（唔會定格／瞬移）、足跡 wake＋滾動 spin 有生效、真 rAF 畫面逐格移動、CDP 觸控拖桿（畫布＋SWING 掣）都推得郁個波**、極短拖桿取消、SWING 掣拖桿、Esc 取消、兩種出界罰桿重置、成績表九行＋跳洞、入洞 banner＋自動下一洞、九洞全打完→完成畫面→新紀錄→再打一場、成績表重開、靜音持久化、視角轉向／重設、首次拖桿提示、兩個 cycle 換洞後 GPU 資源有界。
 
 ### 部署 · Deployment
 

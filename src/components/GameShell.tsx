@@ -153,6 +153,13 @@ export function GameShell() {
     if (!canvas) return;
 
     const findCanvas = () => container.querySelector("canvas") as HTMLCanvasElement | null;
+    const capture = (cv: HTMLCanvasElement, pointerId: number) => {
+      try {
+        cv.setPointerCapture?.(pointerId);
+      } catch {
+        // the pointer may already be released — window-level move/up listeners still handle it
+      }
+    };
 
     const onPointerDown = (e: PointerEvent) => {
       const eng = engineRef.current;
@@ -173,14 +180,14 @@ export function GameShell() {
           orbitPointer.current = e.pointerId;
           orbitLast.current = { x: e.clientX, y: e.clientY };
         }
-        cv.setPointerCapture?.(e.pointerId);
+        capture(cv, e.pointerId);
         return;
       }
       if (e.button !== 0) return;
       if (eng.pointerDown(e.clientX, e.clientY, e.pointerId)) {
         aimPointer.current = e.pointerId;
         setDragging(true);
-        cv.setPointerCapture?.(e.pointerId);
+        capture(cv, e.pointerId);
         eng.uiSound();
       }
     };
@@ -220,7 +227,13 @@ export function GameShell() {
       pointers.current.delete(e.pointerId);
       if (!eng) return;
       if (aimPointer.current === e.pointerId) {
-        eng.pointerUp(e.clientX, e.clientY, e.pointerId);
+        if (e.type === "pointercancel") {
+          // Android Chrome may fire pointercancel with cleared (0,0) coordinates on a system
+          // gesture / palm rejection; release using the last known aim state instead of a wild shot.
+          eng.pointerUp(undefined, undefined, e.pointerId);
+        } else {
+          eng.pointerUp(e.clientX, e.clientY, e.pointerId);
+        }
         aimPointer.current = null;
         setDragging(false);
       }

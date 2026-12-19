@@ -8,9 +8,22 @@ import type { MaterialLibrary } from "@/lib/scene/materials";
  * Everything is allocated once — no per-frame geometry or material creation.
  */
 
-const TRAIL_N = 18;
+const TRAIL_N = 26;
 const AIM_N = 180;
 const CONFETTI_N = 44;
+const DUST_N = 14;
+
+interface Dust {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  max: number;
+  size: number;
+}
 
 interface Confetti {
   x: number;
@@ -33,6 +46,21 @@ export class WorldFx {
   private readonly trail: THREE.InstancedMesh;
   private readonly trailPos: { x: number; y: number; z: number; age: number }[] = [];
   private trailTimer = 0;
+  private trailRendered = 0;
+
+  /* strike feedback (shock ring + flash + dust puff at the tee) */
+  private readonly strikeRing: THREE.Mesh;
+  private readonly strikeRingMat: THREE.MeshBasicMaterial;
+  private strikeT = -1;
+  private readonly strikeFlash: THREE.Sprite;
+  private strikeFlashMat: THREE.SpriteMaterial;
+  private flashT = -1;
+  private flashPower = 0;
+  private readonly dust: THREE.InstancedMesh;
+  private readonly dustData: Dust[] = [];
+
+  /** Accumulated rolling angle of the ball mesh (radians) — exposed for tests / diagnostics. */
+  spinAngle = 0;
 
   private readonly aimDots: THREE.InstancedMesh;
   private aimPath: Vec2[] = [];
@@ -83,6 +111,47 @@ export class WorldFx {
     this.trail.frustumCulled = false;
     this.trail.count = 0;
     scene.add(this.trail);
+
+    /* ---------------- strike ring / flash / dust ---------------- */
+    const strikeGeo = new THREE.RingGeometry(0.34, 0.52, 36);
+    strikeGeo.rotateX(-Math.PI / 2);
+    this.strikeRingMat = new THREE.MeshBasicMaterial({
+      color: 0xbdf4ff,
+      transparent: true,
+      opacity: 0,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.strikeRing = new THREE.Mesh(strikeGeo, this.strikeRingMat);
+    this.strikeRing.position.y = 0.06;
+    this.strikeRing.visible = false;
+    this.strikeRing.renderOrder = 3;
+    scene.add(this.strikeRing);
+
+    this.strikeFlashMat = new THREE.SpriteMaterial({
+      map: mats.glowSprite(0xcafcff, 0.9).map,
+      color: 0xcafcff,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.strikeFlash = new THREE.Sprite(this.strikeFlashMat);
+    this.strikeFlash.scale.setScalar(2.4);
+    this.strikeFlash.visible = false;
+    scene.add(this.strikeFlash);
+
+    const dustGeo = new THREE.SphereGeometry(1, 6, 5);
+    const dustMat = new THREE.MeshBasicMaterial({ color: 0xd9fbff, transparent: true, opacity: 0.55, depthWrite: false, toneMapped: false });
+    this.dust = new THREE.InstancedMesh(dustGeo, dustMat, DUST_N);
+    this.dust.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.dust.frustumCulled = false;
+    this.dust.count = 0;
+    scene.add(this.dust);
+    for (let i = 0; i < DUST_N; i += 1) {
+      this.dustData.push({ x: 0, y: -100, z: 0, vx: 0, vy: 0, vz: 0, life: 0, max: 1, size: 0.04 });
+    }
 
     /* ---------------- aim line ---------------- */
     const dotGeo = new THREE.SphereGeometry(1, 10, 8);
@@ -146,6 +215,14 @@ export class WorldFx {
 
   /* ---------------- ball ---------------- */
 
+  get trailSampleCount(): number {
+    return this.trailPos.length;
+  }
+
+  get trailInstanceCount(): number {
+    return this.trailRendered;
+  }
+
   syncBall(x: number, y: number, z: number, vx: number, vz: number, dt: number, visible: boolean): void {
     this.ball.visible = visible;
     this.ballGlow.visible = visible && y > -1.2;
@@ -156,18 +233,74 @@ export class WorldFx {
     const speed = Math.hypot(vx, vz);
     if (speed > 0.05) {
       const axis = new THREE.Vector3(vz, 0, -vx).normalize();
-      this.ball.rotateOnWorldAxis(axis, (speed * dt) / 0.32);
+      const dTheta = (speed * dt) / 0.32;
+      this.ball.rotateOnWorldAxis(axis, dTheta);
+      this.spinAngle += dTheta;
       this.ballShadow.scale.setScalar(1 + Math.min(0.35, speed * 0.02));
     } else {
       this.ballShadow.scale.setScalar(1);
     }
-    // rolling trail
+    // rolling wake: keep dropping a glowing dot behind the ball while it is moving
     this.trailTimer += dt;
-    if (visible && y >= -0.05 && speed > 1.2 && this.trailTimer > 0.028) {
+    if (visible && y >= -0.05 && speed > 0.7 && this.trailTimer > 0.024) {
       this.trailTimer = 0;
       this.trailPos.push({ x, y: 0.1, z, age: 0 });
       if (this.trailPos.length > TRAIL_N) this.trailPos.shift();
     }
+  }
+
+  /** Impact flash + expanding shock ring + dust puff at the tee when a putt is struck. */
+  strike(x: number, z: number, dirX: number, dirZ: number, power: number): void {
+    const len = Math.hypot(dirX, dirZ) || 1;
+    const ux = dirX / len;
+    const uz = dirZ / len;
+
+    this.strikeRing.position.set(x, 0.06, z);
+    this.strikeRing.scale.set(0.7, 1, 0.7);
+    this.strikeRing.visible = true;
+    this.strikeRingMat.opacity = 0.9;
+    this.strikeT = 0;
+
+    this.strikeFlash.position.set(x, 0.34, z);
+    this.flashPower = power;
+    this.strikeFlash.visible = true;
+    this.strikeFlashMat.opacity = 0.9;
+    this.flashT = 0;
+
+    const n = Math.min(DUST_N, 6 + Math.round(power * 6));
+    for (let i = 0; i < n; i += 1) {
+      const d = this.dustData[i];
+      const back = 0.5 + Math.random() * 1.9 * (0.4 + power);
+      const side = (Math.random() - 0.5) * 1.9;
+      d.x = x - ux * 0.14 + (Math.random() - 0.5) * 0.2;
+      d.y = 0.07 + Math.random() * 0.12;
+      d.z = z - uz * 0.14 + (Math.random() - 0.5) * 0.2;
+      d.vx = -ux * back - uz * side + (Math.random() - 0.5) * 0.9;
+      d.vz = -uz * back + ux * side + (Math.random() - 0.5) * 0.9;
+      d.vy = 0.9 + Math.random() * 1.6 * (0.5 + power);
+      d.life = 0;
+      d.max = 0.32 + Math.random() * 0.24;
+      d.size = 0.035 + Math.random() * 0.05;
+    }
+    this.dust.count = n;
+
+    // seed the wake at the tee so the trail starts on the very first rolling frame
+    this.trailTimer = 10;
+    this.trailPos.push({ x, y: 0.1, z, age: 0 });
+    if (this.trailPos.length > TRAIL_N) this.trailPos.shift();
+  }
+
+  /** Clear motion-only effects when switching holes (keeps the shared pooled meshes). */
+  resetMotionFx(): void {
+    this.trailPos.length = 0;
+    this.trailRendered = 0;
+    this.trail.count = 0;
+    this.trailTimer = 0;
+    this.strikeT = -1;
+    this.strikeRing.visible = false;
+    this.flashT = -1;
+    this.strikeFlash.visible = false;
+    this.dust.count = 0;
   }
 
   /* ---------------- aim ---------------- */
@@ -231,8 +364,8 @@ export class WorldFx {
       }
     }
     for (const p of this.trailPos) {
-      const k = 1 - p.age / 0.55;
-      const s = 0.05 + 0.13 * k;
+      const k = Math.max(0, 1 - p.age / 0.55);
+      const s = 0.05 + 0.14 * k;
       this.dummy.position.set(p.x, p.y, p.z);
       this.dummy.rotation.set(0, 0, 0);
       this.dummy.scale.setScalar(Math.max(0.001, s));
@@ -241,7 +374,64 @@ export class WorldFx {
       ti += 1;
     }
     this.trail.count = ti;
+    this.trailRendered = ti;
     if (this.trail.instanceMatrix) this.trail.instanceMatrix.needsUpdate = true;
+
+    /* strike ring / flash / dust */
+    if (this.strikeT >= 0) {
+      this.strikeT += dt;
+      const k = Math.min(1, this.strikeT / 0.42);
+      const s = 0.7 + k * 2.2;
+      this.strikeRing.scale.set(s, 1, s);
+      this.strikeRingMat.opacity = 0.9 * (1 - k) * (1 - k);
+      if (k >= 1) {
+        this.strikeT = -1;
+        this.strikeRing.visible = false;
+      }
+    }
+    if (this.flashT >= 0) {
+      this.flashT += dt;
+      const k = Math.min(1, this.flashT / 0.22);
+      const s = 2.4 * (1 - k * 0.72) * (0.65 + this.flashPower * 0.65);
+      this.strikeFlash.scale.setScalar(Math.max(0.01, s));
+      this.strikeFlashMat.opacity = 0.9 * (1 - k);
+      if (k >= 1) {
+        this.flashT = -1;
+        this.strikeFlash.visible = false;
+      }
+    }
+    if (this.dust.count > 0) {
+      let alive = 0;
+      for (let i = 0; i < this.dust.count; i += 1) {
+        const d = this.dustData[i];
+        d.life += dt;
+        if (d.life < d.max) {
+          d.vy -= 4.5 * dt;
+          d.x += d.vx * dt;
+          d.y += d.vy * dt;
+          d.z += d.vz * dt;
+          if (d.y < 0.04) {
+            d.y = 0.04;
+            d.vy *= -0.3;
+            d.vx *= 0.5;
+            d.vz *= 0.5;
+          }
+          alive += 1;
+          const k = 1 - d.life / d.max;
+          this.dummy.position.set(d.x, d.y, d.z);
+          this.dummy.rotation.set(0, 0, 0);
+          this.dummy.scale.setScalar(Math.max(0.001, d.size * (0.35 + k)));
+        } else {
+          this.dummy.position.set(0, -100, 0);
+          this.dummy.rotation.set(0, 0, 0);
+          this.dummy.scale.setScalar(0.001);
+        }
+        this.dummy.updateMatrix();
+        this.dust.setMatrixAt(i, this.dummy.matrix);
+      }
+      this.dust.instanceMatrix.needsUpdate = true;
+      if (alive === 0) this.dust.count = 0;
+    }
 
     /* aim line */
     if (this.aimVisible) {

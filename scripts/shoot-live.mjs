@@ -5,10 +5,13 @@ import { mkdirSync } from "node:fs";
  * Live verification of https://kowloon-minigolf-3d.vercel.app across the three target viewports:
  *  - zero console / page errors and zero failed requests
  *  - WebGL canvas renders (draw calls, triangles)
- *  - real drag-to-putt moves the ball and increments strokes
+ *  - real drag-to-putt moves the ball AND the rendered ball mesh visibly travels across animated frames
  *  - scorecard + hole select works
  *  - desktop also plays a full nine-hole round with the reference solutions
- *  - saves the two required screenshots into /workspace/downloads
+ *  - saves the required screenshots into /workspace/downloads:
+ *      kowloon-minigolf-3d-live-{desktop,tablet,mobile}.png
+ *      kowloon-minigolf-3d-fix-rolling.png  (desktop, ball mid-roll with wake trail)
+ *      kowloon-minigolf-3d-fix-mobile.png   (mobile, ball mid-roll with wake trail)
  */
 const BASE = process.env.BASE ?? "https://kowloon-minigolf-3d.vercel.app";
 const OUT = process.env.OUT ?? "/workspace/downloads";
@@ -54,6 +57,83 @@ async function advanceUntil(page, checkSrc, maxSeconds, step = 0.1) {
   return s;
 }
 
+/** Pull back on the ball (mouse, or real CDP touch events on the mobile profile) and release for a putt. */
+async function dragPutt(page, cdp, ball, cup, pull, useTouch) {
+  const dx = cup.x - ball.x;
+  const dy = cup.y - ball.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const points = [];
+  for (let i = 1; i <= 6; i += 1) {
+    points.push({ x: ball.x - (dx / len) * ((pull * i) / 6), y: ball.y - (dy / len) * ((pull * i) / 6) });
+  }
+  if (useTouch && cdp) {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: ball.x, y: ball.y, id: 1 }] });
+    for (const p of points) {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: p.x, y: p.y, id: 1 }] });
+      await page.waitForTimeout(12);
+    }
+  } else {
+    await page.mouse.move(ball.x, ball.y);
+    await page.mouse.down();
+    for (const p of points) await page.mouse.move(p.x, p.y);
+  }
+}
+async function releasePutt(page, cdp, useTouch) {
+  if (useTouch && cdp) {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  } else {
+    await page.mouse.up();
+  }
+}
+
+/** Sample rendered rAF frames while the ball rolls; returns evidence of visible motion on screen. */
+async function motionSample(page, maxMs = 3200) {
+  return page.evaluate((limit) => {
+    return new Promise((resolve) => {
+      const frames = [];
+      const started = performance.now();
+      const tick = () => {
+        const api = window.__minigolf;
+        const s = api.getState();
+        const scr = api.ballVisualScreen();
+        frames.push({
+          phase: s.phase,
+          vis: s.visual.ball,
+          sim: { x: s.ball.x, z: s.ball.z },
+          scr,
+          trail: s.visual.trailInstances,
+          spin: s.visual.spin,
+        });
+        const done = frames.length >= 2 && s.phase !== "rolling";
+        if (done || performance.now() - started > limit) {
+          const rolling = frames.filter((f) => f.phase === "rolling");
+          const positions = new Set(rolling.map((f) => `${f.vis.x.toFixed(2)},${f.vis.z.toFixed(2)}`));
+          const screenPos = new Set(rolling.map((f) => `${f.scr.x.toFixed(1)},${f.scr.y.toFixed(1)}`));
+          let maxLag = 0;
+          for (const f of rolling) maxLag = Math.max(maxLag, Math.abs(f.vis.x - f.sim.x), Math.abs(f.vis.z - f.sim.z));
+          const v0 = rolling[0]?.vis ?? { x: 0, z: 0 };
+          let travel = 0;
+          for (const f of rolling) travel = Math.max(travel, Math.hypot(f.vis.x - v0.x, f.vis.z - v0.z));
+          resolve({
+            sampledFrames: frames.length,
+            rollingFrames: rolling.length,
+            distinctRenderedPositions: positions.size,
+            distinctScreenPositions: screenPos.size,
+            travelWorldUnits: Number(travel.toFixed(2)),
+            maxMeshSimLag: Number(maxLag.toFixed(2)),
+            maxTrailInstances: Math.max(0, ...rolling.map((f) => f.trail)),
+            maxSpin: Number(Math.max(0, ...rolling.map((f) => f.spin)).toFixed(2)),
+            endPhase: frames[frames.length - 1].phase,
+          });
+        } else {
+          requestAnimationFrame(tick);
+        }
+      };
+      requestAnimationFrame(tick);
+    });
+  }, maxMs);
+}
+
 for (const t of targets) {
   const context = await browser.newContext({
     viewport: { width: t.width, height: t.height },
@@ -64,6 +144,8 @@ for (const t of targets) {
     hasTouch: t.mobile,
   });
   const page = await context.newPage();
+  const cdp = t.mobile ? await context.newCDPSession(page) : null;
+  if (cdp) await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
   const problems = [];
   page.on("console", (m) => {
     if (m.type() === "error") problems.push(`console: ${m.text()}`);
@@ -87,21 +169,45 @@ for (const t of targets) {
   // --- drag-to-putt on the live build: start on the ball, pull back toward the tee-side, release
   const ball = await page.evaluate(() => window.__minigolf.ballScreen());
   const cup = await page.evaluate(() => window.__minigolf.worldToScreen(-2, -8, 0.1));
-  const dx = cup.x - ball.x;
-  const dy = cup.y - ball.y;
-  const len = Math.hypot(dx, dy);
   const pull = t.width < 500 ? 110 : 130;
-  await page.mouse.move(ball.x, ball.y);
-  await page.mouse.down();
-  for (let i = 1; i <= 6; i += 1) {
-    await page.mouse.move(ball.x - (dx / len) * (pull * i) / 6, ball.y - (dy / len) * (pull * i) / 6);
-  }
+  await dragPutt(page, cdp, ball, cup, pull, t.mobile);
   const during = await state(page);
   await page.screenshot({ path: `${OUT}/kowloon-minigolf-3d-live-${t.name}-aim.png` });
-  await page.mouse.up();
+  await releasePutt(page, cdp, t.mobile);
   const afterUp = await state(page);
+  // real animated frames: is the rendered ball mesh moving on screen?
+  const motion = await motionSample(page, 3200);
   const rolled = await advance(page, 1.5);
   const moved = Math.hypot(rolled.ball.x - first.ball.x, rolled.ball.z - first.ball.z);
+
+  // --- dedicated mid-roll screenshot with the wake trail visible (desktop + mobile)
+  let midRollShot = null;
+  if (t.name === "desktop" || t.name === "mobile") {
+    await page.evaluate(() => window.__minigolf.goToHole(0));
+    await page.waitForTimeout(500);
+    await page.addStyleTag({ content: ".hole-intro,.drag-hint{display:none !important}" });
+    const b2 = await page.evaluate(() => window.__minigolf.ballScreen());
+    const c2 = await page.evaluate(() => window.__minigolf.worldToScreen(-2, -8, 0.1));
+    const ref = Math.min(Math.max(Math.min(t.width, t.height) * 0.34, 130), 330);
+    await dragPutt(page, cdp, b2, c2, Math.round(ref * 0.47), t.mobile);
+    await releasePutt(page, cdp, t.mobile);
+    await advance(page, 0.42);
+    // let the renderer draw the mid-roll frame (ball + wake trail)
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const mid = await state(page);
+    const filename = t.name === "desktop" ? "kowloon-minigolf-3d-fix-rolling.png" : "kowloon-minigolf-3d-fix-mobile.png";
+    await page.screenshot({ path: `${OUT}/${filename}` });
+    midRollShot = {
+      file: `${OUT}/${filename}`,
+      phase: mid.phase,
+      meshAt: { x: Number(mid.visual.ball.x.toFixed(2)), z: Number(mid.visual.ball.z.toFixed(2)) },
+      simAt: { x: Number(mid.ball.x.toFixed(2)), z: Number(mid.ball.z.toFixed(2)) },
+      teeAt: { x: 3.9, z: 8.4 },
+      trailInstances: mid.visual.trailInstances,
+      trailSamples: mid.visual.trail,
+      spin: Number(mid.visual.spin.toFixed(2)),
+    };
+  }
 
   // --- scorecard + hole select
   await page.getByTestId("open-scorecard").click();
@@ -170,7 +276,9 @@ for (const t of targets) {
       strokesAfter: afterUp.strokes,
       phaseAfter: afterUp.phase,
       movedWorldUnits: Number(moved.toFixed(2)),
+      renderedMotion: motion,
     },
+    midRollShot,
     scorecard: { rows, jumpedHoleId: jumped.holeId, holeLabel: holeLabel?.trim() },
     overflow: overflow.sw - overflow.cw,
     badResponses,
@@ -181,3 +289,17 @@ for (const t of targets) {
 }
 await browser.close();
 console.log(JSON.stringify(report, null, 2));
+const failed = report.some(
+  (r) =>
+    r.httpStatus !== 200 ||
+    r.problems.length > 0 ||
+    r.badResponses.length > 0 ||
+    r.drag.phaseAfter !== "rolling" ||
+    r.drag.renderedMotion.distinctRenderedPositions < 3 ||
+    r.drag.renderedMotion.maxMeshSimLag > 0.8 ||
+    r.overflow > 0,
+);
+if (failed) {
+  console.error("LIVE VERIFICATION FAILED");
+  process.exitCode = 1;
+}

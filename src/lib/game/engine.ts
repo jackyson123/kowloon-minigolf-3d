@@ -77,7 +77,28 @@ export interface StateSnapshot {
   results: (HoleResult | null)[];
   roundComplete: boolean;
   muted: boolean;
-  ball: { x: number; z: number; y: number; vx: number; vz: number; speed: number; resting: boolean; onWood: boolean };
+  ball: {
+    x: number;
+    z: number;
+    y: number;
+    vx: number;
+    vz: number;
+    speed: number;
+    resting: boolean;
+    onWood: boolean;
+    /** Position of the actually rendered ball mesh (follows the physics ball every frame while rolling). */
+    visX: number;
+    visY: number;
+    visZ: number;
+  };
+  visual: {
+    /** Live Three.js ball mesh position + wake / spin diagnostics (what the player sees on screen). */
+    ball: { x: number; y: number; z: number };
+    visible: boolean;
+    trail: number;
+    trailInstances: number;
+    spin: number;
+  };
   aim: { active: boolean; power: number; dirX: number; dirZ: number; cancel: boolean };
   simTime: number;
   diagnostics: WorldDiagnostics;
@@ -181,6 +202,7 @@ export class MiniGolfEngine {
   };
   private onContextLost = (e: Event): void => {
     e.preventDefault();
+    this.world.notifyContextLost();
   };
   private onContextRestored = (): void => {
     this.world.rebuildAfterContextRestore();
@@ -244,6 +266,7 @@ export class MiniGolfEngine {
     this.lastResult = null;
     this.aim.active = false;
     this.world.fx.clearAim();
+    this.world.fx.resetMotionFx();
     this.resetBallVisual();
     this.applyHoleView();
     this.audio.woodRoll(0);
@@ -362,6 +385,10 @@ export class MiniGolfEngine {
     this.aim.power = 0;
     this.aim.cancel = false;
     this.world.fx.clearAim();
+    // Kick-off feedback: shock ring + flash + dust puff at the tee, and seed the wake trail
+    // so the ball visibly launches and rolls from the very first rendered frame.
+    this.world.fx.strike(this.sim.x, this.sim.z, this.sim.vx, this.sim.vz, power);
+    this.world.setFocus(this.sim.x, this.sim.z, "rolling");
     this.audio.resume();
     this.audio.putt(power);
     this.hudDirty = true;
@@ -543,7 +570,13 @@ export class MiniGolfEngine {
       this.accum += dt;
       let steps = 0;
       const maxSteps = 16;
+      // Remember the physics state just before the newest substep so the rendered ball can be
+      // interpolated between the last two substeps (smooth motion at any refresh rate).
+      let prevStepX = sim.x;
+      let prevStepZ = sim.z;
       while (this.accum >= SIM_DT && steps < maxSteps && this.phase === "rolling") {
+        prevStepX = sim.x;
+        prevStepZ = sim.z;
         this.prevVx = sim.vx;
         this.prevVz = sim.vz;
         stepSim(hole, sim, SIM_DT, this.onSimEvent);
@@ -551,6 +584,15 @@ export class MiniGolfEngine {
         steps += 1;
       }
       if (steps >= maxSteps) this.accum = 0;
+      if (this.phase === "rolling") {
+        // The rendered ball must follow the physics ball every frame while it rolls. Previously
+        // ballVisX/Z were only copied in aiming / sinking / oob phases, so the mesh stayed frozen
+        // on the tee for the whole roll and then teleported to the resting spot when "rest" fired.
+        const alpha = steps > 0 ? Math.min(1, this.accum / SIM_DT) : 1;
+        this.ballVisX = prevStepX + (sim.x - prevStepX) * alpha;
+        this.ballVisZ = prevStepZ + (sim.z - prevStepZ) * alpha;
+        this.ballY = BALL_R;
+      }
     } else {
       sim.t += dt;
     }
@@ -604,6 +646,8 @@ export class MiniGolfEngine {
       dt,
       true,
     );
+    // subtle camera follow keeps the ball near the middle of the screen while it rolls
+    this.world.setFocus(this.ballVisX, this.ballVisZ, this.phase);
     this.elapsed = Math.max(this.elapsed, sim.t);
   }
 
@@ -718,6 +762,20 @@ export class MiniGolfEngine {
           speed: Math.hypot(this.sim.vx, this.sim.vz),
           resting: this.sim.resting,
           onWood: this.sim.onWood,
+          visX: this.ballVisX,
+          visY: this.ballY,
+          visZ: this.ballVisZ,
+        },
+        visual: {
+          ball: {
+            x: this.world.fx.ball.position.x,
+            y: this.world.fx.ball.position.y,
+            z: this.world.fx.ball.position.z,
+          },
+          visible: this.world.fx.ball.visible,
+          trail: this.world.fx.trailSampleCount,
+          trailInstances: this.world.fx.trailInstanceCount,
+          spin: this.world.fx.spinAngle,
         },
         aim: { active: this.aim.active, power: this.aim.power, dirX: this.aim.dirX, dirZ: this.aim.dirZ, cancel: this.aim.cancel },
         simTime: this.sim.t,
@@ -769,6 +827,10 @@ export class MiniGolfEngine {
       setMuted: (m: boolean): void => this.setMuted(m),
       worldToScreen: (x: number, z: number, y = 0.32): { x: number; y: number } => this.worldToScreen(x, y, z),
       ballScreen: (): { x: number; y: number } => this.worldToScreen(this.sim.x, BALL_R, this.sim.z),
+      ballVisualScreen: (): { x: number; y: number } => {
+        const p = this.world.fx.ball.position;
+        return this.world.screenOf(p.x, p.y, p.z);
+      },
       sceneStats: (): WorldDiagnostics => this.world.diagnostics,
     };
     (window as unknown as { __minigolf?: typeof api }).__minigolf = api;

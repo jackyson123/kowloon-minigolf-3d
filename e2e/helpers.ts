@@ -11,7 +11,26 @@ export interface Snapshot {
   results: ({ strokes: number; stars: number; key: string } | null)[];
   roundComplete: boolean;
   muted: boolean;
-  ball: { x: number; z: number; y: number; vx: number; vz: number; speed: number; resting: boolean; onWood: boolean };
+  ball: {
+    x: number;
+    z: number;
+    y: number;
+    vx: number;
+    vz: number;
+    speed: number;
+    resting: boolean;
+    onWood: boolean;
+    visX: number;
+    visY: number;
+    visZ: number;
+  };
+  visual: {
+    ball: { x: number; y: number; z: number };
+    visible: boolean;
+    trail: number;
+    trailInstances: number;
+    spin: number;
+  };
   aim: { active: boolean; power: number; dirX: number; dirZ: number; cancel: boolean };
   simTime: number;
   diagnostics: { calls: number; triangles: number; geometries: number; textures: number; post: boolean };
@@ -33,6 +52,7 @@ declare global {
       setMuted: (m: boolean) => void;
       worldToScreen: (x: number, z: number, y?: number) => { x: number; y: number };
       ballScreen: () => { x: number; y: number };
+      ballVisualScreen: () => { x: number; y: number };
       sceneStats: () => Snapshot["diagnostics"];
     };
   }

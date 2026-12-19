@@ -12,6 +12,7 @@ import { WorldFx } from "@/lib/scene/fx";
 import { setOutlineMaterial } from "@/lib/scene/props";
 
 export type Quality = "low" | "high";
+export type CameraFocusMode = "aiming" | "rolling" | "oob" | "sinking" | "complete";
 
 export interface WorldDiagnostics {
   calls: number;
@@ -72,6 +73,15 @@ export class MiniGolfWorld {
   };
 
   private disposed = false;
+  private contextLost = false;
+
+  /* subtle ball-follow focus (eased offsets from the hole centre + slight roll-in zoom) */
+  private focusTargetX = 0;
+  private focusTargetZ = 0;
+  private focusX = 0;
+  private focusZ = 0;
+  private rollBlend = 0;
+  private focusMode: CameraFocusMode = "aiming";
 
   constructor(private readonly canvas: HTMLCanvasElement, quality: Quality) {
     this.quality = quality;
@@ -164,10 +174,39 @@ export class MiniGolfWorld {
     const handle = buildHoleView(hole, this.mats);
     this.hole = handle;
     this.scene.add(handle.group);
+    // reset camera follow state for the new hole
+    this.focusTargetX = 0;
+    this.focusTargetZ = 0;
+    this.focusX = 0;
+    this.focusZ = 0;
+    this.rollBlend = 0;
+    this.focusMode = "aiming";
     // shadow frustum & light follow the hole centre
     this.lightTarget.position.set(handle.bounds.cx, 0, handle.bounds.cz);
     this.keyLight.position.set(handle.bounds.cx - 14, 26, handle.bounds.cz + 14);
     this.fitCamera();
+  }
+
+  /**
+   * Gently pan the camera toward the ball (clamped, so the whole rooftop stays readable) and
+   * ease in a small zoom while the ball is rolling — keeps the moving ball unmistakably in view.
+   */
+  setFocus(ballX: number, ballZ: number, mode: CameraFocusMode): void {
+    this.focusMode = mode;
+    const b = this.hole?.bounds;
+    if (!b) return;
+    const baseZ = this.cam.targetZ || b.cz;
+    const w = mode === "rolling" ? 0.52 : mode === "sinking" ? 0.46 : mode === "oob" ? 0.34 : 0.2;
+    let fx = (ballX - b.cx) * w;
+    let fz = (ballZ - baseZ) * w;
+    const maxShift = mode === "rolling" || mode === "sinking" ? 3.6 : 2.2;
+    const len = Math.hypot(fx, fz);
+    if (len > maxShift) {
+      fx *= maxShift / len;
+      fz *= maxShift / len;
+    }
+    this.focusTargetX = fx;
+    this.focusTargetZ = fz;
   }
 
   get holeDefinition(): HoleDef | null {
@@ -263,13 +302,21 @@ export class MiniGolfWorld {
 
   private updateCamera(alpha: number): void {
     const c = this.cam;
-    c.az += (c.targetAz - c.az) * alpha;
-    c.el += (c.targetEl - c.el) * alpha;
-    c.zoom += (c.targetZoom - c.zoom) * alpha;
+    const k = Math.min(1, Math.max(0, alpha));
+    c.az += (c.targetAz - c.az) * k;
+    c.el += (c.targetEl - c.el) * k;
+    c.zoom += (c.targetZoom - c.zoom) * k;
     const b = this.hole?.bounds;
-    const tx = b ? b.cx : 0;
-    const tz = c.targetZ || (b ? b.cz : 0);
-    const dist = c.baseDist * c.zoom;
+    const baseTx = b ? b.cx : 0;
+    const baseTz = c.targetZ || (b ? b.cz : 0);
+    // ball-follow focus eases after the ball; the roll-in zoom adds ~12% when a putt is moving
+    this.focusX += (this.focusTargetX - this.focusX) * k;
+    this.focusZ += (this.focusTargetZ - this.focusZ) * k;
+    const rollTarget = this.focusMode === "rolling" || this.focusMode === "sinking" ? 1 : 0;
+    this.rollBlend += (rollTarget - this.rollBlend) * k;
+    const tx = baseTx + this.focusX;
+    const tz = baseTz + this.focusZ;
+    const dist = c.baseDist * c.zoom * (1 - 0.12 * this.rollBlend);
     const ce = Math.cos(c.el);
     this.tmp.set(tx, c.targetY, tz);
     this.camera.position.set(
@@ -321,14 +368,25 @@ export class MiniGolfWorld {
   }
 
   render(dt: number, elapsed: number): void {
-    if (this.disposed) return;
+    if (this.disposed || this.contextLost) return;
     this.updateCamera(Math.min(1, dt * 10));
     this.hole?.update(elapsed);
     updateSkyline(this.skyline, elapsed);
     this.fx.update(dt, elapsed);
     this.renderer.info.reset();
-    if (this.composer) this.composer.render(dt);
-    else this.renderer.render(this.scene, this.camera);
+    if (this.composer) {
+      try {
+        this.composer.render(dt);
+      } catch {
+        // Some mobile GPUs cannot complete the HDR bloom render target. Fall back to the plain
+        // forward pass so the ball and scene keep animating instead of freezing on a dead canvas.
+        this.composer = null;
+        this.bloom = null;
+        this.renderer.render(this.scene, this.camera);
+      }
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 
   cameraInfo(): { el: number; az: number; dist: number; fov: number; x: number; y: number; z: number } {
@@ -358,7 +416,13 @@ export class MiniGolfWorld {
     };
   }
 
+  /** Pause rendering while the WebGL context is lost (the rAF loop keeps running). */
+  notifyContextLost(): void {
+    this.contextLost = true;
+  }
+
   rebuildAfterContextRestore(): void {
+    this.contextLost = false;
     // Force every shared texture and geometry back onto the GPU, then rebuild the post stack.
     const touch = (tex: unknown): void => {
       const t = tex as THREE.Texture | null;
