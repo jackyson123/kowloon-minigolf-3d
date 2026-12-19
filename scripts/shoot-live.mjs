@@ -29,11 +29,26 @@ const SOLUTIONS = [
   [1.0572, 0.9],
 ];
 
-const targets = [
+const ALL_TARGETS = [
   { name: "desktop", width: 1440, height: 900, mobile: false, shot: "kowloon-minigolf-3d-live-desktop.png" },
   { name: "tablet", width: 980, height: 1400, mobile: false, shot: "kowloon-minigolf-3d-live-tablet.png" },
   { name: "mobile", width: 390, height: 844, mobile: true, shot: "kowloon-minigolf-3d-live-mobile.png" },
 ];
+const ONLY = process.env.ONLY ? process.env.ONLY.split(",") : null;
+const targets = ALL_TARGETS.filter((t) => !ONLY || ONLY.includes(t.name));
+
+/** Screenshot with a short retry — SwiftShader occasionally drops a capture under heavy load. */
+async function shot(page, path, attempts = 3) {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      await page.screenshot({ path, timeout: 60_000 });
+      return;
+    } catch (err) {
+      if (i === attempts - 1) throw err;
+      await page.waitForTimeout(500);
+    }
+  }
+}
 
 const browser = await chromium.launch({
   args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--disable-lcd-text"],
@@ -164,7 +179,7 @@ for (const t of targets) {
   await page.waitForTimeout(1300);
   const first = await state(page);
   // required live screenshot (fresh visit, hole intro chip + HUD visible)
-  await page.screenshot({ path: `${OUT}/${t.shot}` });
+  await shot(page, `${OUT}/${t.shot}`);
 
   // --- drag-to-putt on the live build: start on the ball, pull back toward the tee-side, release
   const ball = await page.evaluate(() => window.__minigolf.ballScreen());
@@ -172,7 +187,7 @@ for (const t of targets) {
   const pull = t.width < 500 ? 110 : 130;
   await dragPutt(page, cdp, ball, cup, pull, t.mobile);
   const during = await state(page);
-  await page.screenshot({ path: `${OUT}/kowloon-minigolf-3d-live-${t.name}-aim.png` });
+  await shot(page, `${OUT}/kowloon-minigolf-3d-live-${t.name}-aim.png`);
   await releasePutt(page, cdp, t.mobile);
   const afterUp = await state(page);
   // real animated frames: is the rendered ball mesh moving on screen?
@@ -196,7 +211,7 @@ for (const t of targets) {
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const mid = await state(page);
     const filename = t.name === "desktop" ? "kowloon-minigolf-3d-fix-rolling.png" : "kowloon-minigolf-3d-fix-mobile.png";
-    await page.screenshot({ path: `${OUT}/${filename}` });
+    await shot(page, `${OUT}/${filename}`);
     midRollShot = {
       file: `${OUT}/${filename}`,
       phase: mid.phase,
@@ -212,7 +227,7 @@ for (const t of targets) {
   // --- scorecard + hole select
   await page.getByTestId("open-scorecard").click();
   const rows = await page.locator('[data-testid^="score-row-"]').count();
-  await page.screenshot({ path: `${OUT}/kowloon-minigolf-3d-live-${t.name}-scorecard.png` });
+  await shot(page, `${OUT}/kowloon-minigolf-3d-live-${t.name}-scorecard.png`);
   await page.getByTestId("play-hole-4").click();
   await page.waitForTimeout(200);
   const jumped = await state(page);
@@ -247,7 +262,7 @@ for (const t of targets) {
     await page.waitForTimeout(300);
     const done = await state(page);
     const modalVisible = await page.getByTestId("complete-modal").isVisible();
-    await page.screenshot({ path: `${OUT}/kowloon-minigolf-3d-live-desktop-complete.png` });
+    await shot(page, `${OUT}/kowloon-minigolf-3d-live-desktop-complete.png`);
     await page.getByTestId("play-again").click();
     await page.waitForTimeout(200);
     const fresh = await state(page);
