@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a1a55"/>
+      <stop offset="0.55" stop-color="#a13a77"/>
+      <stop offset="1" stop-color="#ff9a5c"/>
+    </linearGradient>
+    <radialGradient id="green" cx="0.5" cy="0.4" r="0.7">
+      <stop offset="0" stop-color="#58c06c"/>
+      <stop offset="1" stop-color="#2f7a45"/>
+    </radialGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#sky)"/>
+  <path d="M6 52 C18 38 30 42 40 30 C46 23 54 22 60 26 L64 64 L0 64 Z" fill="url(#green)" opacity="0.95"/>
+  <path d="M6 52 C18 38 30 42 40 30 C46 23 54 22 60 26" fill="none" stroke="#f4e7cf" stroke-width="3" stroke-linecap="round"/>
+  <line x1="42" y1="14" x2="42" y2="40" stroke="#fff4dc" stroke-width="3" stroke-linecap="round"/>
+  <path d="M42 14 L56 19 L42 25 Z" fill="#e2384a" stroke="#fff4dc" stroke-width="1.5"/>
+  <circle cx="24" cy="49" r="4" fill="#fffaf0" stroke="#150e26" stroke-width="1.5"/>
+  <path d="M14 47 C18 44 21 44 24 46" fill="none" stroke="#3fe6ff" stroke-width="2" stroke-dasharray="2 3" stroke-linecap="round"/>
+</svg>
